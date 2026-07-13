@@ -1,0 +1,44 @@
+name: "Retiring services report"
+
+on:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC — retiring-VM check
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  retiring_vms:
+    # Conditional access: runs only where explicitly enabled
+    if: vars.DEPLOYMENTS_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Azure login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: scripts/huginn
+
+      - name: Check retiring VM sizes
+        run: |
+          cargo build --release --manifest-path scripts/huginn/Cargo.toml --bin retiring-vms
+          ./scripts/huginn/target/release/retiring-vms | tee retiring.log
+          { echo "## Retiring VM check"; echo '```'; tail -40 retiring.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: retiring-vms-report
+          path: |
+            retiring_vms.csv
+            migration_options.csv
+          if-no-files-found: warn

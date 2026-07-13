@@ -1,0 +1,73 @@
+name: Module CI
+
+on:
+  pull_request:
+    paths:
+      - "modules/**"
+
+permissions:
+  contents: read
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      modules: ${{ steps.changed.outputs.modules }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed modules
+        id: changed
+        run: |
+          base=$(git merge-base "origin/${{ github.base_ref }}" HEAD)
+          modules=$(git diff --name-only "$base" HEAD -- modules/ \
+            | cut -d/ -f1-2 | sort -u | jq -R . | jq -cs .)
+          echo "modules=$modules" >> "$GITHUB_OUTPUT"
+          echo "Changed modules: $modules"
+
+  validate:
+    needs: detect
+    if: needs.detect.outputs.modules != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module: ${{ fromJson(needs.detect.outputs.modules) }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: Terraform fmt
+        run: terraform fmt -check -recursive ${{ matrix.module }}
+
+      - name: Terraform validate
+        working-directory: ${{ matrix.module }}
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate -no-color
+
+      - name: Validate example
+        if: hashFiles(format('{0}/examples/basic/*.tf', matrix.module)) != ''
+        working-directory: ${{ matrix.module }}/examples/basic
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate -no-color
+
+      - uses: terraform-linters/setup-tflint@v4
+
+      - name: TFLint
+        working-directory: ${{ matrix.module }}
+        run: |
+          tflint --init --config "$GITHUB_WORKSPACE/.tflint.hcl"
+          tflint --config "$GITHUB_WORKSPACE/.tflint.hcl"
+
+      - name: Trivy misconfiguration scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: config
+          scan-ref: ${{ matrix.module }}
+          exit-code: "1"
+          severity: HIGH,CRITICAL

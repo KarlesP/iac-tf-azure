@@ -1,0 +1,76 @@
+#cloud-config
+package_update: true
+package_upgrade: true
+packages:
+  - git
+  - curl
+  - ca-certificates
+  - gnupg
+  - jq
+
+write_files:
+  - path: /etc/profile.d/envvars
+    permissions: '0755'
+    owner: root:root
+    content: |
+      RUNNER_FILE=${runner_file}
+  - path: /etc/systemd/system/gh_sh_runner.service
+    owner: root:root
+    permissions: '0644'
+    encoding: b64
+    content: ${service_unit}
+  - path: /root/github-token.txt
+    owner: root:root
+    permissions: '0600'
+    content: |
+      ${gh_token}
+
+
+runcmd:
+  #Install az cli
+  - [ bash, -lc, "export DEBIAN_FRONTEND=noninteractive; apt-get update -y"]
+  - [ bash, -lc, "export DEBIAN_FRONTEND=noninteractive; curl -sL https://aka.ms/InstallAzureCLIDeb | bash" ]
+  - [ bash, -lc, "az --version"]
+  #Install gh cli and authenticate
+  - [ bash, -lc, "mkdir -p /etc/apt/keyrings" ]
+  - [ bash, -lc, "curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg" ]
+  - [ bash, -lc, "chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg" ]
+  - [ bash, -lc, "echo \"deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\" > /etc/apt/sources.list.d/github-cli.list" ]
+  - [ bash, -lc, "export DEBIAN_FRONTEND=noninteractive; apt-get update -y && apt-get install -y gh" ]
+  - [ bash, -lc, "gh --version" ]
+  - [ bash, -lc, "cp /root/github-token.txt /home/${username}/ && chown -R ${username}:${username} /home/${username}" ]
+  #- [ bash, -lc, 'su - ${username} -c "gh auth login --hostname github.com --with-token < /home/${username}/github-token.txt"' ]
+
+  # Basic sanity checks (won’t fail cloud-init if any check fails)
+  - [ bash, -lc, "mkdir /opt/actions-runner  && cd /opt/actions-runner; curl -o ${runner_file} -L https://github.com/actions/runner/releases/download/v2.329.0/${runner_file}" ]
+  - [ bash, -lc, 'echo "194f1e1e4bd02f80b7e9633fc546084d8d4e19f3928a324d512ea53430102e1d  /opt/actions-runner/${runner_file}" | shasum -a 256 -c' ]
+  - [ bash, -lc, "cd /opt/actions-runner; tar xzf ${runner_file}" ]
+  - [ bash, -lc, "chown -R ${username}:${username} /opt/actions-runner" ]
+    # example: get org runner registration token
+  #- [ bash, -lc, 'su - ${username} -c "REG_TOKEN=$(gh api -X POST /orgs/${ORG}/actions/runners/registration-token --jq .token) && echo $REG_TOKEN > /home/${username}/runner_reg_token.txt"' ]
+  - |
+    bash -lc '
+      USERNAME=${username}
+      ORG=${ORG}
+      su - "$USERNAME" -c "
+        set -e
+        gh auth login --hostname github.com --with-token < /home/$USERNAME/github-token.txt
+        REG_TOKEN=\$(gh api -X POST /orgs/$ORG/actions/runners/registration-token --jq .token)
+        cd /opt/actions-runner
+        ./config.sh --url https://github.com/$ORG \
+                    --unattended \
+                    --name azure_inttrust_runner \
+                    --labels azure-inttrust \
+                    --work _work \
+                    --replace \
+                    --token \$REG_TOKEN
+      "
+    ' 
+  # < /home/${username}/runner_reg_token.txt
+  #- [ bash, -lc, "./run.sh" ]
+  - [ bash, -lc, "systemctl daemon-reload" ]
+  - [ bash, -lc, "systemctl enable gh_sh_runner.service" ]
+  - [ bash, -lc, "systemctl start gh_sh_runner.service" ]
+
+
+final_message: "Cloud-init completed. Installed Git, Github self hosted runner, Service enabled and started"

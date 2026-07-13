@@ -1,0 +1,31 @@
+[Unit]
+Description=Github Self Hosted Runner
+Wants=network-online.target cloud-init.service
+After=network-online.target cloud-init.service
+
+[Service]
+Type=simple
+User=azureuser
+Group=azureuser
+WorkingDirectory=/opt/actions-runner/
+
+
+# Run the app (uses the stable symlink)
+ExecStart=/opt/actions-runner/run.sh
+
+# Robust shutdown & restart behavior
+SuccessExitStatus=143
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# Hardening (optional but recommended)
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/opt/actions-runner
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

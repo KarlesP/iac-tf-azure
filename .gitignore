@@ -1,0 +1,29 @@
+# Terraform
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+backend_override.tf
+*_override.tf
+*_override.tf.json
+.terraform.lock.hcl
+
+# Sensitive variable files (examples ship *.tfvars.example instead)
+*.tfvars
+!*.tfvars.example
+# Deployment env defaults and stack config are non-secret and committed
+!deployments/**/env/*.tfvars
+!stacks/**/*.tfvars
+
+# Rust build output
+scripts/huginn/target/
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

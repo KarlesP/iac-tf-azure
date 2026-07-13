@@ -1,0 +1,150 @@
+name: E2E deploy with policy pre-flight
+
+on:
+  workflow_dispatch:
+    inputs:
+      deployment:
+        description: "Deployment root under deployments/"
+        required: true
+        type: choice
+        options: # extend as deployments/<name> roots are added
+          - key_vault
+      environment:
+        description: "Target environment (env/<environment>.tfvars)"
+        required: true
+        type: choice
+        options:
+          - dev
+          - prod
+        default: dev
+      teardown:
+        description: "Destroy the deployment after a successful apply (e2e test mode)"
+        required: true
+        type: boolean
+        default: true
+      preflight:
+        description: "Run the bootstrap readiness checklist (access level + policy notice)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  ARM_USE_OIDC: "true"
+  ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  TF_DIR: deployments/${{ inputs.deployment }}
+  VAR_FILE: env/${{ inputs.environment }}.tfvars
+  STATE_KEY: ${{ inputs.deployment }}.${{ inputs.environment }}.e2e.tfstate
+
+jobs:
+  e2e:
+    # Conditional access: deployments run only where explicitly enabled
+    # (set repo variable DEPLOYMENTS_ENABLED=true after bootstrap)
+    if: vars.DEPLOYMENTS_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # Unique per-run names so e2e never collides with real deployments or
+      # soft-deleted remnants. CAF abbreviations come from the same
+      # naming.json the naming module reads.
+      - name: Compute e2e resource names
+        run: |
+          scheme=modules/naming/naming.json
+          abbr=$(jq -r --arg d "${{ inputs.deployment }}" '.abbreviations[$d] // empty' "$scheme")
+          if [ -n "$abbr" ]; then
+            name="$abbr-e2e-${{ github.run_id }}"
+          else
+            abbr=$(jq -r --arg d "${{ inputs.deployment }}" '.compact_abbreviations[$d] // empty' "$scheme")
+            name="${abbr}e2e${{ github.run_id }}"
+          fi
+          rg="$(jq -r '.abbreviations.resource_group' "$scheme")-e2e-${{ github.run_id }}"
+          echo "E2E_OVERRIDES=-var name=$name -var resource_group_name=$rg" >> "$GITHUB_ENV"
+          echo "e2e names: $name / $rg"
+
+      - uses: ./.github/actions/tf-setup
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          state-rg: ${{ vars.STATE_RG }}
+          storage-account: ${{ vars.TF_SA_NAME }}
+          container: ${{ vars.CONTAINER_NAME }}
+          state-key: ${{ env.STATE_KEY }}
+          location: ${{ vars.PRIMARY_LOCATION }}
+          tf-dir: ${{ env.TF_DIR }}
+
+      # Bootstrap readiness checklist: app access level + general policy notice
+      - name: Readiness checklist
+        if: inputs.preflight
+        run: |
+          bash bootstrap/preflight.sh "${{ secrets.AZURE_CLIENT_ID }}" | tee checklist.log
+          { echo "## Readiness checklist"; echo '```'; cat checklist.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Terraform plan
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          terraform plan -input=false -no-color -var-file="$VAR_FILE" $E2E_OVERRIDES -out=tfplan
+          terraform show -json tfplan > plan.json
+
+      - name: Fetch policy state
+        run: |
+          az policy assignment list --disable-scope-strict-match -o json > assignments.json
+          az policy definition list -o json > definitions.json
+          az policy set-definition list -o json > set_definitions.json
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: scripts/huginn
+
+      - name: Policy pre-flight
+        id: preflight
+        run: |
+          cargo build --release --manifest-path scripts/huginn/Cargo.toml --bin policy-preflight
+          set +e
+          ./scripts/huginn/target/release/policy-preflight \
+            "$TF_DIR/plan.json" assignments.json definitions.json set_definitions.json \
+            | tee preflight.md
+          code=${PIPESTATUS[0]}
+          cat preflight.md >> "$GITHUB_STEP_SUMMARY"
+          exit $code
+
+      - name: Terraform apply
+        id: apply
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          set +e
+          terraform apply -input=false -no-color tfplan 2>&1 | tee apply.log
+          code=${PIPESTATUS[0]}
+          if [ $code -ne 0 ] && grep -q "RequestDisallowedByPolicy" apply.log; then
+            {
+              echo "## ❌ Deployment blocked by Azure Policy at apply time"
+              echo ""
+              echo "Azure rejected the request. Policies involved:"
+              echo ""
+              grep -o '"policyDefinitionDisplayName":"[^"]*"' apply.log | cut -d'"' -f4 | sort -u | sed 's/^/- **/;s/$/**/'
+              grep -o '"policyAssignmentName":"[^"]*"' apply.log | cut -d'"' -f4 | sort -u | sed 's/^/  - assignment: /'
+              echo ""
+              echo "**What to do:** adjust the deployment's tfvars to satisfy the policy, request an exemption, or deploy to an unaffected scope. Full error in the apply step log."
+            } >> "$GITHUB_STEP_SUMMARY"
+          elif [ $code -eq 0 ]; then
+            {
+              echo "## ✅ Deployed: ${{ inputs.deployment }} → ${{ inputs.environment }}"
+              echo '```'
+              terraform output -no-color
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit $code
+
+      - name: Teardown
+        if: inputs.teardown && steps.apply.outcome == 'success'
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          terraform destroy -input=false -auto-approve -no-color -var-file="$VAR_FILE" $E2E_OVERRIDES
+          echo "## 🧹 Teardown complete" >> "$GITHUB_STEP_SUMMARY"

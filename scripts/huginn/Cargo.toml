@@ -1,0 +1,17 @@
+[package]
+name = "huginn"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
+scraper = "0.20"
+
+[[bin]]
+name = "retiring-vms"
+path = "src/bin/retiring_vms.rs"
+
+[[bin]]
+name = "policy-preflight"
+path = "src/bin/policy_preflight.rs"

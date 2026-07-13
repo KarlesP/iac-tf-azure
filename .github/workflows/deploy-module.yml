@@ -1,0 +1,182 @@
+name: Deploy module
+
+on:
+  workflow_dispatch:
+    inputs:
+      deployment:
+        description: "Deployment root under deployments/"
+        required: true
+        type: choice
+        options: # extend as deployments/<name> roots are added
+          - key_vault
+      environment:
+        description: "Target environment (picks env/<environment>.tfvars and the approval gate)"
+        required: true
+        type: choice
+        options:
+          - dev
+          - prod
+        default: dev
+      action:
+        description: "plan = review only; apply/destroy require environment approval"
+        required: true
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
+        default: plan
+      preflight:
+        description: "Run the bootstrap readiness checklist (access level + policy notice)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  ARM_USE_OIDC: "true"
+  ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  TF_DIR: deployments/${{ inputs.deployment }}
+  VAR_FILE: env/${{ inputs.environment }}.tfvars
+  STATE_KEY: ${{ inputs.deployment }}.${{ inputs.environment }}.tfstate
+
+jobs:
+  gates:
+    # Conditional access: deployments run only where explicitly enabled
+    # (set repo variable DEPLOYMENTS_ENABLED=true after bootstrap)
+    if: vars.DEPLOYMENTS_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: Quality gates
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate -no-color
+          test -f "$VAR_FILE" || { echo "Missing $VAR_FILE"; exit 1; }
+
+      - name: Trivy misconfiguration scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: config
+          scan-ref: ${{ env.TF_DIR }}
+          exit-code: "1"
+          severity: HIGH,CRITICAL
+
+      - name: Pre-deployment checklist
+        run: |
+          {
+            echo "## Pre-deployment checklist — ${{ inputs.deployment }} → ${{ inputs.environment }}"
+            echo "- [x] fmt / validate / trivy passed"
+            echo "- [x] var file: \`$VAR_FILE\`"
+            echo "- [ ] plan output reviewed (plan job below)"
+            echo "- [ ] approver: right subscription, right environment, no unexpected destroys"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  plan:
+    needs: gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/tf-setup
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          state-rg: ${{ vars.STATE_RG }}
+          storage-account: ${{ vars.TF_SA_NAME }}
+          container: ${{ vars.CONTAINER_NAME }}
+          state-key: ${{ env.STATE_KEY }}
+          location: ${{ vars.PRIMARY_LOCATION }}
+          tf-dir: ${{ env.TF_DIR }}
+
+      # Bootstrap readiness checklist: access level of the deploying app
+      # and a general notice when policy assignments govern the subscription
+      - name: Readiness checklist
+        if: inputs.preflight
+        run: |
+          bash bootstrap/preflight.sh "${{ secrets.AZURE_CLIENT_ID }}" | tee checklist.log
+          { echo "## Readiness checklist"; echo '```'; cat checklist.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Terraform plan
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          extra=""
+          [ "${{ inputs.action }}" = "destroy" ] && extra="-destroy"
+          terraform plan $extra -input=false -no-color -var-file="$VAR_FILE" -out=tfplan
+          terraform show -no-color tfplan > plan.txt
+          terraform show -json tfplan > plan.json
+          { echo '## Terraform plan'; echo '```'; tail -c 60000 plan.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fetch policy state
+        run: |
+          az policy assignment list --disable-scope-strict-match -o json > assignments.json
+          az policy definition list -o json > definitions.json
+          az policy set-definition list -o json > set_definitions.json
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: scripts/huginn
+
+      # Module-specific check: do any Deny policies target the resource
+      # types this plan creates?
+      - name: Policy pre-flight
+        run: |
+          cargo build --release --manifest-path scripts/huginn/Cargo.toml --bin policy-preflight
+          set +e
+          ./scripts/huginn/target/release/policy-preflight \
+            "$TF_DIR/plan.json" assignments.json definitions.json set_definitions.json \
+            | tee preflight.md
+          code=${PIPESTATUS[0]}
+          cat preflight.md >> "$GITHUB_STEP_SUMMARY"
+          exit $code
+
+      - name: Upload plan
+        if: inputs.action != 'plan' # only the apply job consumes it
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ inputs.deployment }}-${{ inputs.environment }}
+          path: ${{ env.TF_DIR }}/tfplan
+          retention-days: 1
+
+  apply:
+    if: inputs.action != 'plan'
+    needs: plan
+    runs-on: ubuntu-latest
+    # Native approval gate: configure required reviewers on the
+    # 'dev'/'prod' environments in repo Settings -> Environments
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: ./.github/actions/tf-setup
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          state-rg: ${{ vars.STATE_RG }}
+          storage-account: ${{ vars.TF_SA_NAME }}
+          container: ${{ vars.CONTAINER_NAME }}
+          state-key: ${{ env.STATE_KEY }}
+          location: ${{ vars.PRIMARY_LOCATION }}
+          tf-dir: ${{ env.TF_DIR }}
+
+      - name: Download plan
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan-${{ inputs.deployment }}-${{ inputs.environment }}
+          path: ${{ env.TF_DIR }}
+
+      - name: Terraform apply
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform apply -input=false tfplan
